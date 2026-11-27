@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+*.log
+运行日志.txt
+.DS_Store
+Thumbs.db
+~$*.docx
+.venv/
+venv/
