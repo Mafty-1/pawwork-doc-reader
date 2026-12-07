@@ -1,19 +1,22 @@
-﻿# -*- coding: utf-8 -*-
-"""文档阅读器：盯着“书稿”目录，拖进 docx 就自动解析并刷新页面。
+# -*- coding: utf-8 -*-
+"""文档阅读器：盯着“书稿”目录，拖进 docx / txt / md 就自动解析并刷新页面。
 
 - 本地 HTTP 服务（127.0.0.1:8770），浏览器打开即用，不需要联网
-- 目录里任何 .docx 的新增/修改都会在 2 秒内被捕获，页面自动更新
-- 解析标题（样式标题 / 加粗+下边框）、小标题、断点块
+- 支持 .docx（按样式识别标题）、.txt / .md（按“第X章 / 第X部 / # 标题”识别）
+- 章节自动编号：有卷时为 卷.章（如 1.1），无卷时为 1、2、3
+- 目录三级：书 → 卷 → 章（章下还有小标题）
+- 检索支持 书: / 卷: / 章: 前缀，结果按 书 → 卷 → 章 分层列出
+- 大文件（>12 万字）自动切换为“单章阅读”，避免一次渲染几十万字
 """
 import json
 import os
 import re
-import sys
+import socket
 import threading
 import time
 import traceback
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 from docx import Document
 from docx.oxml.ns import qn
@@ -22,9 +25,12 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 BOOKS_DIR = os.path.join(BASE, "书稿")
 PORT = int(os.environ.get("READER_PORT", "8770"))
 LOG_PATH = os.path.join(BASE, "运行日志.txt")
+SUPPORTED = (".docx", ".txt", ".md")
 
 DATA = {"version": 0, "books": []}
 LOCK = threading.Lock()
+JSON_CACHE = {"v": -1, "s": "", "gz": b""}
+PARSE_CACHE = {}          # path -> (stamp, book)
 
 
 def log(msg):
@@ -90,7 +96,7 @@ CN_RE = re.compile(r"^([一二三四五六七八九十百]+|附[一二三四五�
 def parse_docx(path):
     doc = Document(path)
     book = {"title": "", "subtitle": "", "meta": "", "name": os.path.basename(path),
-            "intro": [], "sections": [], "chars": 0}
+            "kind": "docx", "intro": [], "sections": [], "chars": 0}
     cur = None
     head = 0
     for p in doc.paragraphs:
@@ -116,7 +122,7 @@ def parse_docx(path):
                 num, title = m.group(1), m.group(2).strip()
             else:
                 num, title = "", t
-            cur = {"num": num, "title": title, "blocks": []}
+            cur = {"num": num, "title": title, "vol": "", "blocks": []}
             book["sections"].append(cur)
             continue
         blk = {"t": k if k in ("h2", "brk", "small") else "p", "x": t}
@@ -125,15 +131,118 @@ def parse_docx(path):
     if not book["title"]:
         book["title"] = os.path.splitext(book["name"])[0]
     if not book["sections"]:
-        book["sections"].append({"num": "", "title": "全文", "blocks": book["intro"]})
+        book["sections"].append({"num": "", "title": "全文", "vol": "", "blocks": book["intro"]})
         book["intro"] = []
+    for i, s in enumerate(book["sections"], 1):
+        if not s.get("num"):
+            s["num"] = str(i)
+    return book
+
+
+# ---------------- txt / md 解析 ----------------
+def read_text(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("gb18030", "replace")
+
+
+VOL_RE = re.compile(r"^\s*(第[一二三四五六七八九十百千零〇0-9]+[部卷]|卷[一二三四五六七八九十百千零〇0-9]+)(\s|$)")
+CHAP_RE = re.compile(r"^\s*(第[一二三四五六七八九十百千零〇0-9]+[章回节]|序章|楔子|引子|尾声|后记|番外[一二三四五六七八九十0-9]{0,6})(\s|$|[:：])")
+AUTHOR_RE = re.compile(r"^\s*(作者|著者)\s*[:：]\s*(.+)$")
+
+
+def clean_title(name):
+    s = os.path.splitext(os.path.basename(name))[0]
+    s = s.replace("《", "").replace("》", "")
+    s = re.sub(r"作者\s*[:：].*$", "", s)
+    s = re.sub(r"[\(（][^)）]*[\)）]\s*$", "", s)
+    return s.strip() or os.path.splitext(os.path.basename(name))[0]
+
+
+def parse_txt(path):
+    text = read_text(path)
+    lines = text.splitlines()
+    book = {"title": clean_title(path), "subtitle": "", "meta": "", "name": os.path.basename(path),
+            "kind": os.path.splitext(path)[1].lstrip(".").lower(), "intro": [], "sections": [], "chars": 0}
+    cur = None
+    vol_title = ""
+    vol_i = 0
+    chap_i = 0
+    head_lines = 0
+    for raw in lines:
+        line = raw.strip().replace("\u3000", " ")
+        if not line:
+            continue
+        if head_lines < 8:
+            m = AUTHOR_RE.match(line)
+            if m and not book["meta"]:
+                book["meta"] = "作者：" + m.group(2).strip()
+                head_lines += 1
+                continue
+            if ("内容简介" in line or line.strip(":：") == "简介") and not book["subtitle"]:
+                book["subtitle"] = "内容简介"
+                head_lines += 1
+                continue
+            if head_lines == 0 and line.replace(" ", "") == book["title"]:
+                head_lines += 1
+                continue
+        head_lines += 1
+
+        mv = VOL_RE.match(line)
+        if mv and len(line) <= 30:
+            vol_i += 1
+            chap_i = 0
+            vol_title = line
+            continue
+
+        mc = CHAP_RE.match(line)
+        if mc and len(line) <= 60:
+            chap_i += 1
+            num = ("%d.%d" % (vol_i, chap_i)) if vol_i else str(chap_i)
+            cur = {"num": num, "title": line, "vol": vol_title, "blocks": []}
+            book["sections"].append(cur)
+            continue
+
+        book["chars"] += len(line)
+        blk = {"t": "p", "x": line}
+        if cur is None:
+            book["intro"].append(blk)
+        else:
+            cur["blocks"].append(blk)
+
+    if not book["sections"]:
+        book["sections"].append({"num": "1", "title": "全文", "vol": "", "blocks": book["intro"]})
+        book["intro"] = []
+    return book
+
+
+def parse_book(path):
+    st = os.stat(path)
+    stamp = (int(st.st_mtime), st.st_size)
+    hit = PARSE_CACHE.get(path)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".docx":
+        book = parse_docx(path)
+    elif ext in (".txt", ".md"):
+        book = parse_txt(path)
+    else:
+        raise ValueError("unsupported: " + ext)
+    PARSE_CACHE[path] = (stamp, book)
     return book
 
 
 def scan_books():
     if not os.path.isdir(BOOKS_DIR):
         os.makedirs(BOOKS_DIR, exist_ok=True)
-    files = [f for f in os.listdir(BOOKS_DIR) if f.lower().endswith(".docx") and not f.startswith("~$")]
+    files = [f for f in os.listdir(BOOKS_DIR)
+             if f.lower().endswith(SUPPORTED) and not f.startswith("~$")]
     files.sort()
     books, stamp = [], []
     for f in files:
@@ -141,26 +250,10 @@ def scan_books():
         try:
             st = os.stat(p)
             stamp.append((f, int(st.st_mtime), st.st_size))
-            books.append(parse_docx(p))
+            books.append(parse_book(p))
         except Exception:
             log("解析失败 " + f + "\n" + traceback.format_exc())
     return books, tuple(stamp)
-
-
-def watcher():
-    last = None
-    while True:
-        try:
-            books, stamp = scan_books()
-            if stamp != last:
-                with LOCK:
-                    DATA["books"] = books
-                    DATA["version"] += 1
-                last = stamp
-                log("已加载 %d 篇，版本 %d" % (len(books), DATA["version"]))
-        except Exception:
-            log("扫描出错\n" + traceback.format_exc())
-        time.sleep(2)
 
 
 # ---------------- 页面 ----------------
@@ -194,64 +287,78 @@ body::after{
   content:""; position:fixed; inset:0; z-index:-1;
   background:linear-gradient(180deg, rgba(245,243,238,.55), rgba(245,243,238,.78) 45%, rgba(245,243,238,.86));
 }
-/* 目录 */
 #side{
-  position:fixed; left:0; top:0; bottom:0; width:296px; z-index:20;
+  position:fixed; left:0; top:0; bottom:0; width:300px; z-index:20;
   display:flex; flex-direction:column;
-  background:rgba(252,250,246,.93); backdrop-filter:blur(6px);
+  background:rgba(252,250,246,.95); backdrop-filter:blur(6px);
   border-right:1px solid var(--line);
   font-family:"PingFang SC","Microsoft YaHei",sans-serif;
 }
-#brand{display:flex; align-items:center; gap:12px; padding:20px 20px 16px; border-bottom:1px solid var(--line-soft)}
+#brand{display:flex; align-items:center; gap:12px; padding:18px 20px 14px; border-bottom:1px solid var(--line-soft)}
 #brand .logo{width:40px; height:40px; border-radius:50%; object-fit:cover; flex:none; border:1px solid var(--line)}
 #brand b{display:block; font-size:13.5px; font-weight:600; letter-spacing:.16em}
-#brand small{display:block; margin-top:4px; font-size:10px; letter-spacing:.14em; color:var(--ink-4); font-family:"PingFang SC",sans-serif}
+#brand small{display:block; margin-top:4px; font-size:10px; letter-spacing:.12em; color:var(--ink-4); font-family:"PingFang SC",sans-serif}
 #q{
-  margin:14px 18px 2px; padding:7px 1px; font-size:12.5px; letter-spacing:.03em;
+  margin:12px 18px 2px; padding:7px 1px; font-size:12.5px; letter-spacing:.03em;
   border:none; border-bottom:1px solid var(--line); background:transparent;
   color:var(--ink); outline:none; font-family:inherit;
 }
 #q:focus{border-bottom-color:var(--acc)}
-#q::placeholder{color:var(--ink-4); letter-spacing:.06em}
-#count{margin:8px 20px 10px; min-height:13px; font-size:10px; letter-spacing:.12em; color:var(--ink-4)}
+#q::placeholder{color:var(--ink-4); letter-spacing:.04em}
+#count{margin:6px 20px 4px; min-height:13px; font-size:10px; letter-spacing:.1em; color:var(--ink-4)}
+#hits{max-height:34vh; overflow:auto; padding:0 12px 6px; font-family:"PingFang SC",sans-serif}
+#hits::-webkit-scrollbar{width:5px}
+#hits::-webkit-scrollbar-thumb{background:#dcd7cb; border-radius:3px}
+#hits .hbook{font-size:11px; color:var(--acc); letter-spacing:.05em; margin:7px 0 3px; font-weight:600}
+#hits .hrow{
+  display:flex; gap:6px; padding:3px 6px; border-radius:2px; cursor:pointer;
+  font-size:11.5px; line-height:1.55; color:var(--ink-2);
+}
+#hits .hrow:hover{background:rgba(31,75,87,.07)}
+#hits .hrow .hn{flex:none; min-width:2.6em; color:var(--ink-4); font-variant-numeric:tabular-nums; font-size:10.5px}
+#hits .hrow .ht{flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+#hits .hrow .hc{flex:none; color:#8a6d3b; font-size:10px}
 #tree{overflow:auto; flex:1; padding:0 10px 22px; scrollbar-width:thin}
 #tree::-webkit-scrollbar{width:5px}
 #tree::-webkit-scrollbar-thumb{background:#dcd7cb; border-radius:3px}
-.book{margin:12px 0 2px}
+.book{margin:10px 0 2px}
 .book>b{
-  display:block; padding:9px 10px 7px; cursor:pointer;
-  font-size:12.5px; font-weight:600; letter-spacing:.05em; color:var(--ink-2);
+  display:flex; gap:6px; align-items:baseline; padding:8px 10px 6px; cursor:pointer;
+  font-size:12.5px; font-weight:600; letter-spacing:.04em; color:var(--ink-2);
   border-top:1px solid var(--line-soft);
 }
-.book>b:hover{color:var(--acc)}
+.book>b .cnt{font-weight:400; font-size:10px; color:var(--ink-4)}
+.book>b:hover, .book>b.on{color:var(--acc)}
 .book ul{list-style:none; margin:0; padding:0}
 .sec{
-  display:flex; gap:8px; padding:5px 10px 5px 14px; cursor:pointer;
-  font-size:12.5px; line-height:1.7; color:var(--ink-3); letter-spacing:.01em;
+  display:flex; gap:8px; padding:4px 10px 4px 14px; cursor:pointer;
+  font-size:12.5px; line-height:1.65; color:var(--ink-3); letter-spacing:.01em;
 }
 .sec:hover{background:rgba(31,75,87,.05); color:var(--ink)}
 .sec.on{color:var(--acc); background:rgba(31,75,87,.07); box-shadow:inset 2px 0 0 var(--acc)}
-.sec .n{flex:none; min-width:1.5em; font-size:10.5px; color:var(--ink-4); letter-spacing:0; font-variant-numeric:tabular-nums}
+.sec .n{flex:none; min-width:2.6em; font-size:10.5px; color:var(--ink-4); letter-spacing:0; font-variant-numeric:tabular-nums}
 .sec.on .n{color:var(--acc)}
-.sec .t{flex:1}
-.sec .car{flex:none; width:11px; text-align:center; font-size:8.5px; color:var(--ink-4); transition:transform .18s}
-.sec.open .car{transform:rotate(90deg)}
-.book ul.subs{list-style:none; margin:0; padding:0 0 6px 34px; display:none}
-.book ul.subs.open{display:block}
-.subs li{padding:3px 8px; font-size:11.5px; line-height:1.7; color:var(--ink-3); cursor:pointer; border-left:1px solid transparent}
-.subs li:hover{color:var(--ink-2); border-left-color:var(--line)}
-.subs li.on{color:var(--acc); border-left-color:var(--acc)}
-#foot{display:flex; gap:8px; padding:12px 16px 14px; border-top:1px solid var(--line-soft)}
+.sec .t{flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.vol>div.volrow{
+  display:flex; gap:6px; align-items:center; padding:5px 8px; cursor:pointer;
+  font-size:12px; font-weight:600; color:var(--ink-2); letter-spacing:.03em;
+  background:rgba(31,75,87,.045); border-radius:2px; margin:4px 0 2px;
+}
+.vol>div.volrow:hover{color:var(--acc)}
+.vol>div.volrow .car{font-size:8.5px; color:var(--ink-4); transition:transform .18s}
+.vol.open>div.volrow .car{transform:rotate(90deg)}
+.vol ul.secs{display:none; padding-left:6px}
+.vol.open ul.secs{display:block}
+#foot{display:flex; gap:8px; padding:10px 16px 12px; border-top:1px solid var(--line-soft)}
 #foot button{
   flex:1; padding:8px 0; cursor:pointer; font-family:inherit;
-  font-size:10px; letter-spacing:.14em; color:var(--ink-3);
+  font-size:10px; letter-spacing:.12em; color:var(--ink-3);
   background:transparent; border:1px solid var(--line); border-radius:2px;
 }
 #foot button:hover{color:var(--acc); border-color:var(--acc)}
-/* 正文 */
-#progress{position:fixed; top:0; left:296px; right:0; height:2px; z-index:25; pointer-events:none}
+#progress{position:fixed; top:0; left:300px; right:0; height:2px; z-index:25; pointer-events:none}
 #progress i{display:block; height:100%; width:0; background:var(--acc); opacity:.5; transition:width .12s linear}
-#main{margin-left:296px; padding:0 0 130px}
+#main{margin-left:300px; padding:0 0 130px}
 article{
   max-width:772px; margin:44px auto 0; padding:58px 70px 76px;
   background:var(--card); border:1px solid rgba(60,45,20,.07); border-radius:3px;
@@ -260,18 +367,18 @@ article{
 .booktitle{margin:0 0 10px; font-size:32px; line-height:1.45; font-weight:700; letter-spacing:.03em; color:var(--ink)}
 .booksub{margin:0 0 10px; font-size:14.5px; letter-spacing:.05em; color:var(--ink-3); font-family:"Kaiti SC",KaiTi,serif}
 .bookmeta{
-  margin:0 0 44px; padding-bottom:26px; border-bottom:1px solid var(--line-soft);
+  margin:0 0 34px; padding-bottom:22px; border-bottom:1px solid var(--line-soft);
   font-size:10px; letter-spacing:.18em; color:var(--ink-4);
   font-family:"PingFang SC","Microsoft YaHei",sans-serif;
 }
 h2.s{
   display:flex; gap:8px; align-items:baseline;
-  margin:54px 0 20px; padding-bottom:12px; border-bottom:1px solid var(--ink);
+  margin:48px 0 18px; padding-bottom:12px; border-bottom:1px solid var(--ink);
   font-size:19.5px; font-weight:700; letter-spacing:.04em; scroll-margin-top:22px;
 }
-h2.s .n{flex:none; min-width:1.9em; font-size:12.5px; font-weight:600; letter-spacing:0; color:var(--acc); font-family:"PingFang SC",sans-serif}
+h2.s .n{flex:none; min-width:2.2em; font-size:12.5px; font-weight:600; letter-spacing:0; color:var(--acc); font-family:"PingFang SC",sans-serif}
 h3.ss{
-  position:relative; margin:32px 0 10px; padding-left:15px;
+  position:relative; margin:30px 0 10px; padding-left:15px;
   font-size:14px; font-weight:600; letter-spacing:.1em; color:var(--ink);
   font-family:"PingFang SC","Microsoft YaHei",sans-serif; scroll-margin-top:22px;
 }
@@ -288,16 +395,41 @@ p.brk b{
 }
 p.small{font-size:13.5px; color:var(--ink-3); line-height:1.9}
 mark{background:var(--hit); color:inherit; padding:0 1px}
-.secblock.hit h2.s .n{color:#8a6d3b}
+.chnav{display:flex; gap:10px; justify-content:center; margin:40px 0 0; font-family:"PingFang SC",sans-serif}
+.chnav button{
+  padding:8px 18px; font-size:11px; letter-spacing:.1em; cursor:pointer;
+  color:var(--ink-3); background:transparent; border:1px solid var(--line); border-radius:2px;
+}
+.chnav button:hover:not(:disabled){color:var(--acc); border-color:var(--acc)}
+.chnav button:disabled{opacity:.35; cursor:default}
+.chnav .pos{font-size:10.5px; color:var(--ink-4); align-self:center; letter-spacing:.1em}
 .loading,.empty{padding:56px 8px; color:var(--ink-4); font-size:13px; letter-spacing:.06em; font-family:"PingFang SC",sans-serif; line-height:2}
 .empty code{background:rgba(31,75,87,.07); padding:1px 5px; border-radius:2px; font-size:12px}
-/* 右下 */
 #fab{position:fixed; right:24px; bottom:22px; z-index:30; display:flex; gap:6px; font-family:"PingFang SC",sans-serif}
 #fab button{
   padding:7px 11px; font-size:10px; letter-spacing:.1em; cursor:pointer; color:var(--ink-3); font-family:inherit;
   background:rgba(255,254,251,.9); border:1px solid var(--line); border-radius:2px;
 }
 #fab button:hover{color:var(--acc); border-color:var(--acc)}
+#histMask{position:fixed; inset:0; background:rgba(20,25,30,.42); z-index:60; display:none; align-items:flex-start; justify-content:center; padding-top:8vh; font-family:"PingFang SC",sans-serif}
+#histMask.on{display:flex}
+#histBox{width:min(640px, 92vw); max-height:76vh; background:#fffefb; border-radius:4px; box-shadow:0 30px 80px -30px rgba(0,0,0,.55); display:flex; flex-direction:column; overflow:hidden}
+#histHead{display:flex; align-items:center; gap:10px; padding:14px 18px; border-bottom:1px solid var(--line-soft)}
+#histHead b{font-size:13px; letter-spacing:.16em; color:var(--ink)}
+#histHead .sp{flex:1}
+#histHead button{font-size:10.5px; letter-spacing:.1em; padding:5px 10px; cursor:pointer; color:var(--ink-3); background:transparent; border:1px solid var(--line); border-radius:2px; font-family:inherit}
+#histHead button:hover{color:var(--acc); border-color:var(--acc)}
+#histList{overflow:auto; padding:6px 0 10px}
+#histList::-webkit-scrollbar{width:6px}
+#histList::-webkit-scrollbar-thumb{background:#dcd7cb; border-radius:3px}
+#histList .day{font-size:10px; letter-spacing:.14em; color:var(--ink-4); padding:11px 20px 4px}
+#histList .hitem{display:flex; gap:10px; align-items:baseline; padding:7px 20px; cursor:pointer; font-size:12.5px; color:var(--ink-2)}
+#histList .hitem:hover{background:rgba(31,75,87,.06)}
+#histList .hitem .num{flex:none; min-width:3.2em; color:var(--acc); font-size:10.5px; font-variant-numeric:tabular-nums}
+#histList .hitem .ttl{flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+#histList .hitem .bk{flex:none; max-width:9em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:10px; color:var(--ink-4)}
+#histList .hitem .tm{flex:none; font-size:10px; color:var(--ink-4); font-variant-numeric:tabular-nums}
+#histList .hempty{padding:38px 20px; font-size:12px; color:var(--ink-4); text-align:center; letter-spacing:.06em; line-height:2}
 #toast{
   position:fixed; left:50%; bottom:26px; transform:translateX(-50%) translateY(12px);
   padding:8px 18px; border-radius:2px; font-size:11.5px; letter-spacing:.08em;
@@ -313,12 +445,11 @@ mark{background:var(--hit); color:inherit; padding:0 1px}
   .booktitle{font-size:25px}
 }
 @media print{
-  #side,#fab,#toast,#progress{display:none} #main{margin:0; padding:0}
+  #side,#fab,#toast,#progress,#hits{display:none} #main{margin:0; padding:0}
   body::before,body::after{display:none}
   article{max-width:none; margin:0; padding:0; border:none; box-shadow:none; background:#fff; border-radius:0}
   h2.s{page-break-after:avoid}
 }
-
 </style>
 </head>
 <body>
@@ -327,240 +458,391 @@ mark{background:var(--hit); color:inherit; padding:0 1px}
     <img class="logo" src="/assets/logo.png" alt="">
     <div><b>文档阅读器</b><small id="vlabel">正在加载</small></div>
   </div>
-  <input id="q" placeholder="检索全文（/ 聚焦，Esc 清空）" autocomplete="off">
+  <input id="q" placeholder="检索：关键词 / 书: / 卷: / 章:" autocomplete="off">
   <div id="count"></div>
+  <div id="hits"></div>
   <div id="tree"><div class="empty">正在读取书稿…</div></div>
   <div id="foot">
-    <button id="openDir">打开书稿文件夹</button>
+    <button id="histBtn">历史</button>
+    <button id="openDir">书稿文件夹</button>
     <button id="rescan">重新扫描</button>
   </div>
 </nav>
 <div id="progress"><i></i></div>
 <div id="main"><article id="art"><div class="loading">正在加载…</div></article></div>
 <div id="fab">
-  <button id="prevHit">↑ 命中</button>
   <button id="nextHit">↓ 命中</button>
   <button id="top">顶</button>
 </div>
 <div id="toast"></div>
+
+<div id="histMask">
+  <div id="histBox">
+    <div id="histHead">
+      <b>阅读历史</b>
+      <span class="sp"></span>
+      <button id="histClear">清空</button>
+      <button id="histClose">关闭</button>
+    </div>
+    <div id="histList"></div>
+  </div>
+</div>
 <script>
 const art = document.getElementById('art');
 const tree = document.getElementById('tree');
 const q = document.getElementById('q');
 const countEl = document.getElementById('count');
+const hitsEl = document.getElementById('hits');
 const vlabel = document.getElementById('vlabel');
 const toastEl = document.getElementById('toast');
 
-let CURRENT = {version: -1, books: []};
-let allLi = [], allSubs = [], secBlocks = [], obs = null;
-let currentId = null, lastScroll = 0;
+const BIG = 120000;          // 超过这个字数，按单章阅读
+let DATA = {version:-1, books:[]};
+let activeBook = 0, activeSec = 0;
+let term = '', scope = '', hits = [], hitIdx = -1;
 
 function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 function el(tag, cls, html){ const e=document.createElement(tag); if(cls)e.className=cls; if(html!==undefined)e.innerHTML=html; return e; }
 function toast(msg){ toastEl.textContent=msg; toastEl.classList.add('on'); setTimeout(()=>toastEl.classList.remove('on'), 1800); }
+function isBig(book){ return (book.chars||0) > BIG; }
 
-function render(books){
-  art.innerHTML = ''; tree.innerHTML = '';
-  if(!books.length){
-    tree.appendChild(el('div','empty','<b>书稿目录是空的。</b><br>把 .docx 拖进 <code>书稿</code> 文件夹，这里会自动出现。'));
-    art.appendChild(el('div','loading','把 Word 文档拖进「书稿」文件夹即可阅读。'));
+/* ---------------- 目录 ---------------- */
+function renderTree(){
+  tree.innerHTML = '';
+  if(!DATA.books.length){
+    tree.appendChild(el('div','empty','<b>书稿目录是空的。</b><br>把 .docx / .txt 拖进 <code>书稿</code> 文件夹，这里会自动出现。'));
     return;
   }
-  let secIndex = 0;
-  books.forEach(function(book, bi){
-    // 目录
+  DATA.books.forEach(function(book, bi){
     const wrap = el('div','book');
-    const b = el('b', null, '<span>' + esc(book.title) + '</span>');
-    b.onclick = function(){ const t = document.getElementById('book-' + bi); if(t) t.scrollIntoView({behavior:'smooth', block:'start'}); };
+    const b = el('b');
+    b.innerHTML = '<span>'+esc(book.title)+'</span><span class="cnt">'+book.sections.length+' 章</span>';
+    b.dataset.b = bi;
+    b.onclick = function(){ openBook(bi); };
     wrap.appendChild(b);
+
     const ul = el('ul');
-
-    // 正文
-    const holder = el('div');
-    holder.id = 'book-' + bi;
-    const h1 = el('h1','booktitle', esc(book.title));
-    holder.appendChild(h1);
-    if(book.subtitle) holder.appendChild(el('p','booksub', esc(book.subtitle)));
-    if(book.meta) holder.appendChild(el('p','bookmeta', esc(book.meta)));
-    book.intro.forEach(function(blk){ holder.appendChild(renderBlock(blk)); });
-
-    book.sections.forEach(function(sec){
-      const id = 'sec-' + (++secIndex);
-      const subs = sec.blocks.filter(function(x){ return x.t === 'h2'; });
-
-      const row = el('div','sec' + (subs.length ? ' hasSub' : ''));
-      row.dataset.id = id;
-      row.appendChild(el('span','n', esc(sec.num || '')));
-      row.appendChild(el('span','t', esc(sec.title)));
-      if(subs.length) row.appendChild(el('span','car','▸'));
-      row.onclick = function(e){
-        if(subs.length && e.target.classList.contains('car')){ toggleSubs(id); return; }
-        jump(id);
-        if(subs.length) toggleSubs(id, true);
-      };
-      ul.appendChild(row);
-
-      if(subs.length){
-        const sul = el('ul','subs open');
-        sul.id = 'subs-' + id;
-        row.classList.add('open');
-        subs.forEach(function(sb, si){
-          const sid = id + '-sub-' + si;
-          const li = el('li', null, esc(sb.x));
-          li.dataset.id = sid;
-          li.onclick = function(e){ e.stopPropagation(); jump(sid); };
-          sul.appendChild(li);
-        });
-        ul.appendChild(sul);
+    let curVol = null, sul = null, volLi = null;
+    book.sections.forEach(function(sec, si){
+      if(sec.vol && sec.vol !== curVol){
+        curVol = sec.vol;
+        volLi = el('li','vol');
+        const row = el('div','volrow');
+        row.innerHTML = '<span class="car">▸</span><span>'+esc(sec.vol)+'</span>';
+        const sub = el('ul','secs');
+        row.onclick = function(){ volLi.classList.toggle('open'); };
+        volLi.appendChild(row); volLi.appendChild(sub);
+        ul.appendChild(volLi);
+        sul = sub;
       }
-
-      const box = el('div','secblock');
-      box.id = id;
-      box.appendChild(el('h2','s', (sec.num ? '<span class="n">'+esc(sec.num)+'、</span>' : '') + esc(sec.title)));
-      sec.blocks.forEach(function(blk, bi2){ box.appendChild(renderBlock(blk, id + '-sub-')); });
-      holder.appendChild(box);
+      const row = el('div','sec');
+      row.id = 'tree-'+bi+'-'+si;
+      row.innerHTML = '<span class="n">'+esc(sec.num||'')+'</span><span class="t">'+esc(sec.title)+'</span>';
+      row.onclick = function(){ jumpTo(bi, si); };
+      (sul || ul).appendChild(row);
     });
-
-    // 给小标题块补 id
-    Array.prototype.forEach.call(holder.querySelectorAll('h3.ss'), function(node, i){
-      const secId = node.closest('.secblock').id;
-      node.id = secId + '-sub-' + i;
-    });
-
     wrap.appendChild(ul);
     tree.appendChild(wrap);
-    art.appendChild(holder);
-    art.appendChild(el('div', null, '<hr style="border:none;border-top:1px solid rgba(120,180,200,.22);margin:66px 0 0">'));
   });
+  updateActive();
+}
 
-  allLi = Array.prototype.slice.call(tree.querySelectorAll('.sec'));
-  allSubs = Array.prototype.slice.call(tree.querySelectorAll('.subs li'));
-  secBlocks = Array.prototype.slice.call(art.querySelectorAll('.secblock'));
-  bindObserver();
+function updateActive(){
+  document.querySelectorAll('#tree .sec.on').forEach(function(n){ n.classList.remove('on'); });
+  document.querySelectorAll('#tree .book>b.on').forEach(function(n){ n.classList.remove('on'); });
+  const bookRow = document.querySelector('#tree .book:nth-child('+(activeBook+1)+')>b');
+  if(bookRow) bookRow.classList.add('on');
+  const r = document.getElementById('tree-'+activeBook+'-'+activeSec);
+  if(r){
+    r.classList.add('on');
+    const v = r.closest('.vol');
+    if(v) v.classList.add('open');
+  }
+}
+
+/* ---------------- 正文 ---------------- */
+function markText(s){
+  const t = esc(s);
+  if(!term || scope) return t;
+  const re = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'), 'gi');
+  return t.replace(re, function(m){ return '<mark>'+m+'</mark>'; });
 }
 
 function renderBlock(blk){
   if(blk.t === 'h2') return el('h3','ss', esc(blk.x));
   if(blk.t === 'brk') return el('p','brk', '<b>〔断点〕</b>' + esc(blk.x));
   if(blk.t === 'small') return el('p','small', esc(blk.x));
-  return el('p', null, esc(blk.x));
+  return el('p', null, markText(blk.x));
 }
 
-function toggleSubs(id, force){
-  const row = allLi.find(function(x){ return x.dataset.id === id; });
-  const sul = document.getElementById('subs-' + id);
-  if(!sul) return;
-  const open = force === true ? true : !sul.classList.contains('open');
-  sul.classList.toggle('open', open);
-  if(row) row.classList.toggle('open', open);
+function renderSec(sec, si){
+  const box = el('div','secblock');
+  box.id = 'sec-'+activeBook+'-'+si;
+  box.appendChild(el('h2','s', '<span class="n">'+esc(sec.num||'')+'</span>'+esc(sec.title)));
+  sec.blocks.forEach(function(blk){ box.appendChild(renderBlock(blk)); });
+  return box;
 }
 
-function jump(id){
-  const e = document.getElementById(id);
-  if(e) e.scrollIntoView({behavior:'smooth', block:'start'});
+function renderBody(){
+  const book = DATA.books[activeBook];
+  if(!book){ art.innerHTML = '<div class="loading">没有可显示的内容。</div>'; return; }
+  art.innerHTML = '';
+  art.appendChild(el('h1','booktitle', esc(book.title)));
+  if(book.subtitle) art.appendChild(el('p','booksub', esc(book.subtitle)));
+  const meta = (book.meta ? esc(book.meta)+'　·　' : '') + book.sections.length + ' 章 · '
+             + (book.chars||0).toLocaleString() + ' 字';
+  art.appendChild(el('p','bookmeta', meta));
+  book.intro.forEach(function(blk){ art.appendChild(renderBlock(blk)); });
+
+  if(isBig(book)){
+    const sec = book.sections[activeSec] || book.sections[0];
+    art.appendChild(renderSec(sec, activeSec));
+    const nav = el('div','chnav');
+    const prev = el('button', null, '← 上一章');
+    const next = el('button', null, '下一章 →');
+    prev.disabled = activeSec <= 0;
+    next.disabled = activeSec >= book.sections.length-1;
+    prev.onclick = function(){ if(activeSec>0){ activeSec--; renderBody(); updateActive(); window.scrollTo({top:0}); } };
+    next.onclick = function(){ if(activeSec<book.sections.length-1){ activeSec++; renderBody(); updateActive(); window.scrollTo({top:0}); } };
+    nav.appendChild(prev);
+    nav.appendChild(el('span','pos', (activeSec+1)+' / '+book.sections.length));
+    nav.appendChild(next);
+    art.appendChild(nav);
+  } else {
+    book.sections.forEach(function(sec, si){ art.appendChild(renderSec(sec, si)); });
+  }
+  recordHist(book, isBig(book) ? book.sections[activeSec] : book.sections[0]);
 }
 
-function bindObserver(){
-  if(obs) obs.disconnect();
-  obs = new IntersectionObserver(function(ents){
-    ents.forEach(function(en){
-      if(!en.isIntersecting) return;
-      currentId = en.target.id;
-      allLi.forEach(function(li){ li.classList.toggle('on', li.dataset.id === currentId); });
-      allSubs.forEach(function(li){ li.classList.toggle('on', li.dataset.id === currentId); });
-    });
-  }, {rootMargin:'-12% 0px -72% 0px', threshold:0});
-  secBlocks.forEach(function(s){ obs.observe(s); });
-  art.querySelectorAll('h3.ss').forEach(function(h){ obs.observe(h); });
+function openBook(bi){
+  activeBook = bi; activeSec = 0;
+  renderBody(); updateActive();
+  window.scrollTo({top:0, behavior:'smooth'});
 }
 
-// ---------- 检索 ----------
-let rawText = [], hits = [], hitIdx = -1;
-
-function snapshotText(){
-  rawText = [];
-  art.querySelectorAll('p, h3.ss, h2.s').forEach(function(n){ rawText.push([n, n.innerHTML]); });
+function jumpTo(bi, si){
+  const book = DATA.books[bi];
+  if(!book) return;
+  activeBook = bi;
+  if(isBig(book)) activeSec = si;
+  renderBody(); updateActive();
+  requestAnimationFrame(function(){
+    if(isBig(book)){ window.scrollTo({top:0}); return; }
+    const target = document.getElementById('sec-'+bi+'-'+si);
+    if(target) target.scrollIntoView({behavior:'smooth', block:'start'});
+  });
 }
-function clearMarks(){
-  rawText.forEach(function(x){ x[0].innerHTML = x[1]; });
-  secBlocks.forEach(function(s){ s.classList.remove('hit'); });
-  allLi.forEach(function(li){ li.classList.remove('hide'); });
+
+/* ---------------- 阅读历史 ---------------- */
+const HKEY = 'reader.history.v1';
+
+function loadHist(){
+  try{ return JSON.parse(localStorage.getItem(HKEY) || '[]') || []; }catch(e){ return []; }
+}
+function saveHist(h){
+  try{ localStorage.setItem(HKEY, JSON.stringify(h)); }catch(e){}
+}
+function recordHist(book, sec){
+  if(!book || !sec) return;
+  let h = loadHist().filter(function(r){
+    return !(r.bt === book.title && r.sn === (sec.num||'') && r.st === sec.title);
+  });
+  h.unshift({bt: book.title, sn: sec.num||'', st: sec.title, ts: Date.now()});
+  saveHist(h.slice(0, 200));
+}
+function resolveHist(r){
+  const bi = DATA.books.findIndex(function(b){ return b.title === r.bt; });
+  if(bi < 0) return null;
+  const book = DATA.books[bi];
+  let si = book.sections.findIndex(function(s){ return (s.num||'') === r.sn && s.title === r.st; });
+  if(si < 0) si = book.sections.findIndex(function(s){ return (s.num||'') === r.sn; });
+  if(si < 0) return null;
+  return {bi: bi, si: si};
+}
+function dayLabel(d){
+  const t = new Date(); const today = new Date(t.getFullYear(), t.getMonth(), t.getDate()).getTime();
+  const y = new Date(today - 86400000).getTime();
+  const x = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  if(x === today) return '今天';
+  if(x === y) return '昨天';
+  return (d.getMonth()+1) + ' 月 ' + d.getDate() + ' 日';
+}
+function timeLabel(d){
+  const hh = ('0'+d.getHours()).slice(-2), mm = ('0'+d.getMinutes()).slice(-2);
+  return hh + ':' + mm;
+}
+function renderHist(){
+  const list = document.getElementById('histList');
+  list.innerHTML = '';
+  const h = loadHist();
+  if(!h.length){
+    list.appendChild(el('div','hempty','还没有阅读记录。<br>打开任意一章，这里会自动记下来。'));
+    return;
+  }
+  let lastDay = '';
+  h.forEach(function(r){
+    const d = new Date(r.ts);
+    const day = dayLabel(d);
+    if(day !== lastDay){ lastDay = day; list.appendChild(el('div','day', day)); }
+    const row = el('div','hitem');
+    row.innerHTML = '<span class="num">'+esc(r.sn||'·')+'</span>'
+                  + '<span class="ttl">'+esc(r.st)+'</span>'
+                  + '<span class="bk">'+esc(r.bt)+'</span>'
+                  + '<span class="tm">'+timeLabel(d)+'</span>';
+    row.title = r.bt + ' · ' + (r.sn ? r.sn + ' ' : '') + r.st;
+    row.onclick = function(){
+      const pos = resolveHist(r);
+      if(!pos){ toast('这一章已不在书稿里了'); return; }
+      closeHist(); jumpTo(pos.bi, pos.si);
+    };
+    list.appendChild(row);
+  });
+}
+function openHist(){ renderHist(); document.getElementById('histMask').classList.add('on'); }
+function closeHist(){ document.getElementById('histMask').classList.remove('on'); }
+
+/* ---------------- 检索 ---------------- */
+function countIn(text, t){
+  if(!t) return 0;
+  let n = 0, i = 0;
+  const low = text.toLowerCase();
+  while((i = low.indexOf(t, i)) !== -1){ n++; i += t.length; }
+  return n;
+}
+
+function doSearch(){
+  term = q.value.trim();
+  scope = '';
+  const m = term.match(/^(书|卷|章)\s*[:：]\s*/);
+  if(m){ scope = m[1]; term = term.slice(m[0].length).trim(); }
   hits = []; hitIdx = -1;
-}
-function runSearch(){
-  const term = q.value.trim();
-  clearMarks();
-  if(!term){ countEl.textContent = ''; return; }
-  const re = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+
+  if(!term){
+    hitsEl.innerHTML = ''; countEl.textContent = '';
+    renderBody(); return;
+  }
+  const t = term.toLowerCase();
   let total = 0;
-  rawText.forEach(function(pair){
-    const node = pair[0], src = pair[1];
-    re.lastIndex = 0;
-    if(!re.test(src)) return;
-    re.lastIndex = 0;
-    total += (src.match(re) || []).length;
-    node.innerHTML = src.replace(re, function(m){ return '<mark>' + m + '</mark>'; });
-    const sb = node.closest('.secblock');
-    if(sb) sb.classList.add('hit');
+
+  DATA.books.forEach(function(book, bi){
+    if(scope === '书'){
+      if(book.title.toLowerCase().indexOf(t) !== -1){
+        hits.push({b:bi, si:-1, n:book.sections.length, kind:'book'});
+        total++;
+      }
+      return;
+    }
+    let lastVol = null;
+    book.sections.forEach(function(sec, si){
+      if(scope === '卷'){
+        if(sec.vol && sec.vol.toLowerCase().indexOf(t) !== -1 && sec.vol !== lastVol){
+          lastVol = sec.vol;
+          hits.push({b:bi, si:si, n:0, kind:'vol'});
+          total++;
+        }
+        return;
+      }
+      if(scope === '章'){
+        if(sec.title.toLowerCase().indexOf(t) !== -1){
+          hits.push({b:bi, si:si, n:0, kind:'sec'});
+          total++;
+        }
+        return;
+      }
+      let n = sec.title.toLowerCase().indexOf(t) !== -1 ? 1 : 0;
+      let body = '';
+      for(let i=0;i<sec.blocks.length;i++) body += sec.blocks[i].x + '\n';
+      n += countIn(body.toLowerCase(), t);
+      if(n > 0){ hits.push({b:bi, si:si, n:n, kind:'sec'}); total += n; }
+    });
   });
-  allLi.forEach(function(li){
-    const sec = document.getElementById(li.dataset.id);
-    li.classList.toggle('hide', !(sec && sec.classList.contains('hit')));
-    const sul = document.getElementById('subs-' + li.dataset.id);
-    if(sul && sec && sec.classList.contains('hit')){ sul.classList.add('open'); li.classList.add('open'); }
-  });
-  hits = Array.prototype.slice.call(art.querySelectorAll('mark'));
-  const nsec = art.querySelectorAll('.secblock.hit').length;
-  countEl.textContent = total ? ('命中 ' + total + ' 处 · ' + nsec + ' 节') : '无匹配';
-  hitIdx = -1;
-  if(hits.length) nextHit(1);
+
+  renderHits(total);
+  renderBody();
 }
-function nextHit(dir){
+
+function renderHits(total){
+  hitsEl.innerHTML = '';
+  if(!hits.length){ countEl.textContent = '无匹配'; return; }
+  countEl.textContent = '命中 ' + total + ' 处 · ' + hits.length + ' 条';
+  let lastBook = -1, shown = 0;
+  hits.forEach(function(h){
+    if(shown >= 80) return;
+    const book = DATA.books[h.b];
+    if(h.b !== lastBook){
+      lastBook = h.b;
+      hitsEl.appendChild(el('div','hbook', esc(book.title)));
+    }
+    const row = el('div','hrow');
+    let num = '', title = '';
+    if(h.kind === 'book'){ num = '书'; title = book.title; }
+    else {
+      const sec = book.sections[h.si];
+      num = sec.num || '';
+      title = (h.kind === 'vol') ? sec.vol : sec.title;
+    }
+    row.innerHTML = '<span class="hn">'+esc(num)+'</span><span class="ht">'+esc(title)+'</span>'
+                  + (h.n > 1 ? '<span class="hc">'+h.n+' 处</span>' : '');
+    row.onclick = function(){ jumpTo(h.b, Math.max(h.si, 0)); };
+    hitsEl.appendChild(row);
+    shown++;
+  });
+  if(hits.length > shown) hitsEl.appendChild(el('div','hbook', '…… 还有 ' + (hits.length-shown) + ' 条'));
+}
+
+function nextHit(){
   if(!hits.length) return;
-  hitIdx = (hitIdx + dir + hits.length) % hits.length;
-  hits[hitIdx].scrollIntoView({behavior:'smooth', block:'center'});
+  hitIdx = (hitIdx + 1) % hits.length;
+  const h = hits[hitIdx];
+  jumpTo(h.b, Math.max(h.si, 0));
 }
+
 let timer = null;
-q.addEventListener('input', function(){ clearTimeout(timer); timer = setTimeout(runSearch, 150); });
+q.addEventListener('input', function(){ clearTimeout(timer); timer = setTimeout(doSearch, 250); });
 q.addEventListener('keydown', function(e){
-  if(e.key === 'Enter'){ e.preventDefault(); nextHit(e.shiftKey ? -1 : 1); }
-  if(e.key === 'Escape'){ q.value=''; clearMarks(); countEl.textContent=''; q.blur(); }
+  if(e.key === 'Enter'){ e.preventDefault(); nextHit(); }
+  if(e.key === 'Escape'){ q.value=''; clearTimeout(timer); doSearch(); q.blur(); }
 });
-document.getElementById('nextHit').onclick = function(){ nextHit(1); };
-document.getElementById('prevHit').onclick = function(){ nextHit(-1); };
+document.getElementById('histBtn').onclick = openHist;
+document.getElementById('histClose').onclick = closeHist;
+document.getElementById('histMask').onclick = function(e){ if(e.target.id === 'histMask') closeHist(); };
+document.getElementById('histClear').onclick = function(){
+  if(!loadHist().length) return;
+  if(confirm('清空全部阅读历史？')){ saveHist([]); renderHist(); toast('历史已清空'); }
+};
+document.getElementById('nextHit').onclick = nextHit;
 document.getElementById('top').onclick = function(){ window.scrollTo({top:0, behavior:'smooth'}); };
 document.addEventListener('keydown', function(e){
+  if(e.key === 'Escape' && document.getElementById('histMask').classList.contains('on')){
+    closeHist(); return;
+  }
   if(e.key === '/' && document.activeElement !== q){ e.preventDefault(); q.focus(); q.select(); }
 });
 
-// ---------- 数据与自动刷新 ----------
-function apply(data, keep){
-  const anchor = keep ? currentId : null;
-  CURRENT = data;
-  render(data.books);
-  snapshotText();
-  vlabel.textContent = data.books.length + ' 篇 · 版本 ' + data.version;
+/* ---------------- 数据 ---------------- */
+function apply(d, first){
+  DATA = d;
+  if(activeBook >= DATA.books.length) activeBook = 0;
+  const book = DATA.books[activeBook] || {sections:[]};
+  if(activeSec >= book.sections.length) activeSec = 0;
+  renderTree();
+  renderBody();
+  vlabel.textContent = DATA.books.length + ' 部 · 版本 ' + DATA.version;
   const iq = new URLSearchParams(location.search).get('q');
   if(iq && !q.value) q.value = iq;
-  if(q.value.trim()) runSearch();
-  if(anchor){
-    const t = document.getElementById(anchor);
-    if(t) t.scrollIntoView({block:'start'});
-  }
+  if(q.value.trim()) doSearch();
+  if(!first) toast('已载入新内容 · 版本 ' + DATA.version);
 }
 
 function poll(){
-  fetch('/api/data', {cache:'no-store'})
+  fetch('/api/data?since=' + DATA.version, {cache:'no-store'})
     .then(function(r){ return r.json(); })
     .then(function(d){
-      if(d.version !== CURRENT.version){
-        const isFirst = CURRENT.version < 0;
-        apply(d, !isFirst);
-        if(!isFirst) toast('已载入新内容 · 版本 ' + d.version);
-      }
+      if(d.unchanged) return;
+      apply(d, DATA.version < 0);
     })
     .catch(function(){})
-    .then(function(){ setTimeout(poll, 2000); });
+    .then(function(){ setTimeout(poll, 3000); });
 }
 
 document.getElementById('openDir').onclick = function(){ fetch('/api/open-folder').catch(function(){}); };
@@ -599,13 +881,29 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
-        path = urlparse(self.path).path
+        u = urlparse(self.path)
+        path = u.path
         if path in ("/", "/index.html"):
             self._send(200, PAGE, "text/html; charset=utf-8")
         elif path == "/api/data":
+            qs = parse_qs(u.query)
+            since = qs.get("since", [""])[0]
             with LOCK:
-                payload = json.dumps(DATA, ensure_ascii=False)
+                v = DATA["version"]
+                if since.isdigit() and int(since) == v:
+                    self._send(200, json.dumps({"version": v, "unchanged": True}))
+                    return
+                if JSON_CACHE["v"] != v:
+                    JSON_CACHE["s"] = json.dumps(DATA, ensure_ascii=False)
+                    JSON_CACHE["v"] = v
+                payload = JSON_CACHE["s"]
             self._send(200, payload)
+        elif path == "/api/health":
+            with LOCK:
+                v = DATA["version"]
+                n = len(DATA["books"])
+            self._send(200, json.dumps({"ok": True, "port": PORT, "version": v, "books": n},
+                                       ensure_ascii=False))
         elif path == "/api/open-folder":
             try:
                 os.startfile(BOOKS_DIR)
@@ -613,6 +911,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self._send(500, '{"ok":false}')
         elif path == "/api/rescan":
+            PARSE_CACHE.clear()
             threading.Thread(target=_force_scan, daemon=True).start()
             self._send(200, '{"ok":true}')
         elif path.startswith("/assets/"):
@@ -628,12 +927,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, "not found", "text/plain; charset=utf-8")
 
 
+_LAST_STAMP = None
+
+
 def _force_scan():
     global _LAST_STAMP
     _LAST_STAMP = None
-
-
-_LAST_STAMP = None
 
 
 def watcher_loop():
@@ -647,23 +946,43 @@ def watcher_loop():
                     DATA["version"] += 1
                     v = DATA["version"]
                 _LAST_STAMP = stamp
-                log("已加载 %d 篇，版本 %d" % (len(books), v))
+                log("已加载 %d 部，版本 %d" % (len(books), v))
         except Exception:
             log("扫描出错\n" + traceback.format_exc())
         time.sleep(2)
 
 
+class V6Server(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
 def main():
     os.makedirs(BOOKS_DIR, exist_ok=True)
     log("文档阅读器启动，端口 %d，书稿目录 %s" % (PORT, BOOKS_DIR))
+
+    servers = []
+    # IPv4 回环：http://127.0.0.1:8770/
     try:
-        httpd = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    except OSError:
-        log("端口 %d 已被占用，可能已经在运行，直接退出。" % PORT)
+        servers.append(ThreadingHTTPServer(("127.0.0.1", PORT), Handler))
+    except OSError as e:
+        log("IPv4 绑定失败：%s" % e)
+    # IPv6 回环：http://[::1]:8770/ 与 http://localhost:8770/
+    try:
+        servers.append(V6Server(("::1", PORT), Handler))
+    except OSError as e:
+        log("IPv6 绑定失败（可忽略）：%s" % e)
+
+    if not servers:
+        log("端口 %d 无法绑定，可能已经在运行，直接退出。" % PORT)
         return
+    log("监听地址：%s" % ", ".join(
+        "%s:%d" % (s.server_address[0], s.server_address[1]) for s in servers))
+
     threading.Thread(target=watcher_loop, daemon=True).start()
+    for s in servers[1:]:
+        threading.Thread(target=s.serve_forever, daemon=True).start()
     try:
-        httpd.serve_forever()
+        servers[0].serve_forever()
     except KeyboardInterrupt:
         pass
 
