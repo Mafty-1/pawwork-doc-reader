@@ -8,3 +8,6 @@ Thumbs.db
 ~$*.docx
 .venv/
 venv/
+
+# 书稿里的整本原文（有版权，只在本机读，不进仓库）
+reader/书稿/*.txt

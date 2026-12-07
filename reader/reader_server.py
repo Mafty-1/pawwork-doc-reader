@@ -154,6 +154,24 @@ def read_text(path):
 VOL_RE = re.compile(r"^\s*(第[一二三四五六七八九十百千零〇0-9]+[部卷]|卷[一二三四五六七八九十百千零〇0-9]+)(\s|$)")
 CHAP_RE = re.compile(r"^\s*(第[一二三四五六七八九十百千零〇0-9]+[章回节]|序章|楔子|引子|尾声|后记|番外[一二三四五六七八九十0-9]{0,6})(\s|$|[:：])")
 AUTHOR_RE = re.compile(r"^\s*(作者|著者)\s*[:：]\s*(.+)$")
+HEAD_END = "。！？，、；：…—·\"”]】"
+
+
+def soft_head(lines, i, raw):
+    """手工排版的小标题：上一行空、自身不缩进、下一行缩进、短且不带句末标点。
+
+    用来接住「完本感言（上）」「一个普通人的日常（一）」这类第X章之外的小节。
+    """
+    if raw[:1] in ("\u3000", " ", "\t"):
+        return False
+    s = raw.strip()
+    if not s or len(s) > 26:
+        return False
+    if any(c in s for c in HEAD_END):
+        return False
+    prev_blank = (i == 0) or not lines[i - 1].strip()
+    nxt = lines[i + 1] if i + 1 < len(lines) else ""
+    return bool(prev_blank and nxt[:1] in ("\u3000", " ", "\t"))
 
 
 def clean_title(name):
@@ -174,7 +192,7 @@ def parse_txt(path):
     vol_i = 0
     chap_i = 0
     head_lines = 0
-    for raw in lines:
+    for i, raw in enumerate(lines):
         line = raw.strip().replace("\u3000", " ")
         if not line:
             continue
@@ -202,6 +220,13 @@ def parse_txt(path):
 
         mc = CHAP_RE.match(line)
         if mc and len(line) <= 60:
+            chap_i += 1
+            num = ("%d.%d" % (vol_i, chap_i)) if vol_i else str(chap_i)
+            cur = {"num": num, "title": line, "vol": vol_title, "blocks": []}
+            book["sections"].append(cur)
+            continue
+
+        if cur is not None and soft_head(lines, i, raw):
             chap_i += 1
             num = ("%d.%d" % (vol_i, chap_i)) if vol_i else str(chap_i)
             cur = {"num": num, "title": line, "vol": vol_title, "blocks": []}
